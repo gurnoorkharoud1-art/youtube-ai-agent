@@ -2,12 +2,6 @@ import type { VideoFormat } from "@/generated/prisma/enums";
 import { optionalEnv, requireEnv } from "@/lib/env";
 import { PipelineError, errorMessage } from "@/lib/errors";
 
-/**
- * Scene visuals from two free sources:
- *  - Pollinations.ai: keyless text-to-image (an optional free token raises rate limits)
- *  - Pexels: free stock B-roll clips and photos (free API key, 200 requests/hour)
- */
-
 export type Orientation = "portrait" | "landscape";
 
 export interface Canvas {
@@ -22,11 +16,10 @@ export function canvasFor(format: VideoFormat): Canvas {
     : { width: 1920, height: 1080, orientation: "landscape" };
 }
 
-// ─────────────────────────────────────────────────────────────
 // Pollinations.ai
-// ─────────────────────────────────────────────────────────────
 
-const MAX_PROMPT_CHARS = 900; // the prompt travels in the URL path
+const MAX_PROMPT_CHARS = 900;
+const MAX_RETRIES = 3;
 
 export interface PollinationsOptions {
   width: number;
@@ -47,8 +40,15 @@ export function randomSeed(): number {
   return Math.floor(Math.random() * 2_147_483_647);
 }
 
-export function buildPollinationsUrl(prompt: string, options: PollinationsOptions & { seed: number }): string {
-  const base = optionalEnv("POLLINATIONS_IMAGE_URL", "https://image.pollinations.ai/prompt").replace(/\/+$/, "");
+export function buildPollinationsUrl(
+  prompt: string,
+  options: PollinationsOptions & { seed: number }
+): string {
+  const base = optionalEnv(
+    "POLLINATIONS_IMAGE_URL",
+    "https://image.pollinations.ai/prompt"
+  ).replace(/\/+$/, "");
+
   const params = new URLSearchParams({
     width: String(options.width),
     height: String(options.height),
@@ -57,45 +57,141 @@ export function buildPollinationsUrl(prompt: string, options: PollinationsOption
     nologo: "true",
     safe: "true",
   });
-  const cleanPrompt = prompt.replace(/\s+/g, " ").trim().slice(0, MAX_PROMPT_CHARS);
+
+  const cleanPrompt = prompt
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_PROMPT_CHARS);
+
   return `${base}/${encodeURIComponent(cleanPrompt)}?${params}`;
 }
 
-/** Generate an image and download it, so the render never depends on Pollinations re-serving it. */
-export async function generatePollinationsImage(prompt: string, options: PollinationsOptions): Promise<GeneratedImage> {
-  if (!prompt.trim()) throw new PipelineError("CONFLICT", "The scene has no visual prompt.");
+export async function generatePollinationsImage(
+  prompt: string,
+  options: PollinationsOptions
+): Promise<GeneratedImage> {
+  if (!prompt.trim()) {
+    throw new PipelineError(
+      "CONFLICT",
+      "The scene has no visual prompt."
+    );
+  }
+
   const seed = options.seed ?? randomSeed();
-  const sourceUrl = buildPollinationsUrl(prompt, { ...options, seed });
+  const sourceUrl = buildPollinationsUrl(prompt, {
+    ...options,
+    seed,
+  });
+
   const token = optionalEnv("POLLINATIONS_TOKEN");
 
-  let res: Response;
-  try {
-    res = await fetch(sourceUrl, {
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-      signal: AbortSignal.timeout(options.timeoutMs ?? 90_000),
-    });
-  } catch (error) {
-    throw new PipelineError("PROVIDER", `Pollinations request failed: ${errorMessage(error)}`, { cause: error });
-  }
-  const contentType = res.headers.get("content-type") ?? "";
-  if (!res.ok || !contentType.startsWith("image/")) {
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    let res: Response;
+
+    try {
+      res = await fetch(sourceUrl, {
+        headers: token
+          ? { Authorization: `Bearer ${token}` }
+          : undefined,
+        signal: AbortSignal.timeout(
+          options.timeoutMs ?? 90_000
+        ),
+      });
+    } catch (error) {
+      throw new PipelineError(
+        "PROVIDER",
+        `Pollinations request failed: ${errorMessage(error)}`,
+        { cause: error }
+      );
+    }
+
+    const contentType =
+      res.headers.get("content-type") ?? "";
+
+    if (res.ok && contentType.startsWith("image/")) {
+      const bytes = Buffer.from(await res.arrayBuffer());
+
+      if (bytes.length < 2048) {
+        throw new PipelineError(
+          "PROVIDER",
+          "Pollinations returned an unexpectedly small image."
+        );
+      }
+
+      return {
+        bytes,
+        contentType,
+        seed,
+        sourceUrl,
+      };
+    }
+
     const detail = await res.text().catch(() => "");
+
+    const rateLimited =
+      res.status === 429 ||
+      (res.status === 402 && detail.includes("FREE_LIMIT"));
+
+    if (rateLimited && attempt < MAX_RETRIES) {
+      const match = detail.match(/Retry after (\d+)s/i);
+
+      const retryAfter = res.headers.get("retry-after");
+
+      let waitMs = match
+        ? (Number(match[1]) + 5) * 1000
+        : 50_000;
+
+      if (retryAfter) {
+        const seconds = Number(retryAfter);
+
+        if (Number.isFinite(seconds)) {
+          waitMs = Math.max(
+            waitMs,
+            (seconds + 5) * 1000
+          );
+        } else {
+          const date = Date.parse(retryAfter);
+
+          if (Number.isFinite(date)) {
+            waitMs = Math.max(
+              waitMs,
+              date - Date.now() + 5000
+            );
+          }
+        }
+      }
+
+      console.log(
+        `Pollinations rate limited. Retry ${attempt + 1}/${MAX_RETRIES} after ${waitMs / 1000}s`
+      );
+
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, waitMs)
+      );
+
+      continue;
+    }
+
     const hint =
       res.status === 429
-        ? " (rate limited; wait a few seconds or set POLLINATIONS_TOKEN)"
+        ? " (rate limit reached)"
         : res.status === 402
-          ? " (payment required: Pollinations wants a token or credits for this request; set POLLINATIONS_TOKEN, or use Pexels visuals)"
+          ? " (free limit or payment required)"
           : "";
-    throw new PipelineError("PROVIDER", `Pollinations returned ${res.status} ${contentType}${hint}: ${detail.slice(0, 200)}`);
+
+    throw new PipelineError(
+      "PROVIDER",
+      `Pollinations returned ${res.status} ${contentType}${hint}: ${detail.slice(0, 300)}`
+    );
   }
-  const bytes = Buffer.from(await res.arrayBuffer());
-  if (bytes.length < 2048) throw new PipelineError("PROVIDER", "Pollinations returned an unexpectedly small image.");
-  return { bytes, contentType, seed, sourceUrl };
+
+  throw new PipelineError(
+    "PROVIDER",
+    "Pollinations retries exhausted."
+  );
 }
 
-// ─────────────────────────────────────────────────────────────
 // Pexels
-// ─────────────────────────────────────────────────────────────
 
 export interface PexelsVideoFile {
   id: number;
@@ -128,9 +224,7 @@ interface PexelsPhoto {
 
 export interface StockVisual {
   kind: "video" | "photo";
-  /** Asset to render: an mp4 for videos, a sized JPEG for photos. */
   url: string;
-  /** Still frame for the studio (and the Ken Burns fallback for videos). */
   previewUrl: string;
   width: number;
   height: number;
@@ -142,63 +236,117 @@ export interface StockVisual {
 
 export interface StockSearchOptions {
   orientation: Orientation;
-  /** Prefer clips at least this long so the scene doesn't need to loop. */
   minDurationSeconds?: number;
-  /** Skip these asset URLs (e.g. the scene's current clip) so "regenerate" yields something new. */
   excludeUrls?: string[];
 }
 
-async function pexelsGet<T>(path: string, params: Record<string, string>): Promise<T> {
-  const url = `https://api.pexels.com${path}?${new URLSearchParams(params)}`;
+async function pexelsGet<T>(
+  path: string,
+  params: Record<string, string>
+): Promise<T> {
+  const url =
+    `https://api.pexels.com${path}?${new URLSearchParams(params)}`;
+
   let res: Response;
+
   try {
     res = await fetch(url, {
-      headers: { Authorization: requireEnv("PEXELS_API_KEY") },
+      headers: {
+        Authorization: requireEnv("PEXELS_API_KEY"),
+      },
       signal: AbortSignal.timeout(20_000),
     });
   } catch (error) {
     if (error instanceof PipelineError) throw error;
-    throw new PipelineError("PROVIDER", `Pexels request failed: ${errorMessage(error)}`, { cause: error });
+
+    throw new PipelineError(
+      "PROVIDER",
+      `Pexels request failed: ${errorMessage(error)}`,
+      { cause: error }
+    );
   }
+
   if (!res.ok) {
-    const hint = res.status === 429 ? " (hourly quota reached)" : res.status === 401 ? " (check PEXELS_API_KEY)" : "";
-    throw new PipelineError("PROVIDER", `Pexels returned ${res.status}${hint}`);
+    const hint =
+      res.status === 429
+        ? " (hourly quota reached)"
+        : res.status === 401
+          ? " (check PEXELS_API_KEY)"
+          : "";
+
+    throw new PipelineError(
+      "PROVIDER",
+      `Pexels returned ${res.status}${hint}`
+    );
   }
+
   return (await res.json()) as T;
 }
 
-/**
- * Choose the mp4 rendition closest to 1080p on its short side: sharp enough for a 1080p render
- * without downloading 4K files on the runner.
- */
-export function pickVideoFile(files: PexelsVideoFile[], orientation: Orientation): PexelsVideoFile | null {
+export function pickVideoFile(
+  files: PexelsVideoFile[],
+  orientation: Orientation
+): PexelsVideoFile | null {
   const TARGET_SHORT_SIDE = 1080;
+
   const candidates = files.filter((f) => {
-    if (f.file_type !== "video/mp4" || !f.width || !f.height) return false;
-    return orientation === "portrait" ? f.height >= f.width : f.width >= f.height;
+    if (
+      f.file_type !== "video/mp4" ||
+      !f.width ||
+      !f.height
+    ) {
+      return false;
+    }
+
+    return orientation === "portrait"
+      ? f.height >= f.width
+      : f.width >= f.height;
   });
+
   const score = (f: PexelsVideoFile) => {
     const shortSide = Math.min(f.width!, f.height!);
-    return shortSide >= TARGET_SHORT_SIDE ? shortSide - TARGET_SHORT_SIDE : (TARGET_SHORT_SIDE - shortSide) * 4;
+
+    return shortSide >= TARGET_SHORT_SIDE
+      ? shortSide - TARGET_SHORT_SIDE
+      : (TARGET_SHORT_SIDE - shortSide) * 4;
   };
-  return candidates.sort((a, b) => score(a) - score(b))[0] ?? null;
+
+  return candidates.sort(
+    (a, b) => score(a) - score(b)
+  )[0] ?? null;
 }
 
-export async function searchPexelsVideo(query: string, options: StockSearchOptions): Promise<StockVisual | null> {
-  const data = await pexelsGet<{ videos?: PexelsVideo[] }>("/videos/search", {
+export async function searchPexelsVideo(
+  query: string,
+  options: StockSearchOptions
+): Promise<StockVisual | null> {
+  const data = await pexelsGet<{
+    videos?: PexelsVideo[];
+  }>("/videos/search", {
     query,
     orientation: options.orientation,
     size: "medium",
     per_page: "20",
   });
+
   const exclude = new Set(options.excludeUrls ?? []);
   const minDuration = options.minDurationSeconds ?? 0;
 
   const eligible = (data.videos ?? [])
-    .map((video) => ({ video, file: pickVideoFile(video.video_files, options.orientation) }))
+    .map((video) => ({
+      video,
+      file: pickVideoFile(
+        video.video_files,
+        options.orientation
+      ),
+    }))
     .filter(({ file }) => file && !exclude.has(file.link));
-  // Keep Pexels' relevance order, but prefer clips long enough to cover the narration.
-  const choice = eligible.find(({ video }) => video.duration >= minDuration) ?? eligible[0];
+
+  const choice =
+    eligible.find(
+      ({ video }) => video.duration >= minDuration
+    ) ?? eligible[0];
+
   if (!choice?.file) return null;
 
   return {
@@ -214,19 +362,31 @@ export async function searchPexelsVideo(query: string, options: StockSearchOptio
   };
 }
 
-export async function searchPexelsPhoto(query: string, options: StockSearchOptions): Promise<StockVisual | null> {
-  const data = await pexelsGet<{ photos?: PexelsPhoto[] }>("/v1/search", {
+export async function searchPexelsPhoto(
+  query: string,
+  options: StockSearchOptions
+): Promise<StockVisual | null> {
+  const data = await pexelsGet<{
+    photos?: PexelsPhoto[];
+  }>("/v1/search", {
     query,
     orientation: options.orientation,
     per_page: "20",
   });
+
   const exclude = new Set(options.excludeUrls ?? []);
-  const [w, h] = options.orientation === "portrait" ? [1080, 1920] : [1920, 1080];
+
+  const [w, h] =
+    options.orientation === "portrait"
+      ? [1080, 1920]
+      : [1920, 1080];
 
   for (const photo of data.photos ?? []) {
-    // Pexels' image CDN crops and compresses on the fly.
-    const url = `${photo.src.original}?auto=compress&cs=tinysrgb&fit=crop&w=${w}&h=${h}`;
+    const url =
+      `${photo.src.original}?auto=compress&cs=tinysrgb&fit=crop&w=${w}&h=${h}`;
+
     if (exclude.has(url)) continue;
+
     return {
       kind: "photo",
       url,
@@ -239,10 +399,16 @@ export async function searchPexelsPhoto(query: string, options: StockSearchOptio
       credit: photo.photographer ?? null,
     };
   }
+
   return null;
 }
 
-/** B-roll first; fall back to a stock photo when no clip matches. */
-export async function findStockVisual(query: string, options: StockSearchOptions): Promise<StockVisual | null> {
-  return (await searchPexelsVideo(query, options)) ?? (await searchPexelsPhoto(query, options));
+export async function findStockVisual(
+  query: string,
+  options: StockSearchOptions
+): Promise<StockVisual | null> {
+  return (
+    (await searchPexelsVideo(query, options)) ??
+    (await searchPexelsPhoto(query, options))
+  );
 }
