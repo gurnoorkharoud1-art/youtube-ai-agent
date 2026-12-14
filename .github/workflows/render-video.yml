@@ -68,7 +68,7 @@ jobs:
           cache-dependency-path: cloud/package-lock.json
 
       - name: Install dependencies
-        run: npm ci --no-audit --no-fund
+        run: npm install --no-audit --no-fund
 
       - name: Cache Remotion's headless Chrome
         uses: actions/cache@v5
