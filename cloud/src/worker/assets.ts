@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createWriteStream } from "node:fs";
 import { mkdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
@@ -62,7 +64,46 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   return results;
 }
 
+const exec = promisify(execFile);
+
+// Detect only edge silence; preserve internal pauses and a small speech safety margin.
+export async function prepareVoice(file: string, words: VideoScene["words"]) {
+  const probe = async (p: string) => {
+    const { stdout } = await exec("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", p], { timeout: 30000 });
+    const duration = Number(stdout.trim());
+    if (!Number.isFinite(duration) || duration <= 0) throw new Error("Invalid audio duration");
+    return duration;
+  };
+  const duration = await probe(file);
+  const { stderr } = await exec("ffmpeg", ["-hide_banner", "-nostats", "-i", file, "-af", "silencedetect=noise=-45dB:d=0.18", "-f", "null", "-"], { timeout: 60000, maxBuffer: 4 * 1024 * 1024 });
+  const spans: Array<{start: number; end: number}> = [];
+  let pending: number | null = null;
+  for (const match of stderr.matchAll(/silence_(start|end):\s*(-?[\d.]+)/g)) {
+    const t = Number(match[2]);
+    if (match[1] === "start") pending = t;
+    else if (pending !== null) { spans.push({start: pending, end: t}); pending = null; }
+  }
+  if (pending !== null) spans.push({start: pending, end: duration});
+  const first = spans[0], last = spans.at(-1);
+  let start = first && first.start <= 0.03 ? Math.max(0, first.end - 0.08) : 0;
+  let end = last && last.end >= duration - 0.06 ? Math.min(duration, last.start + 0.08) : duration;
+  if (words.length) {
+    start = Math.min(start, Math.max(0, Math.min(...words.map(w => w.startMs)) / 1000 - 0.08));
+    end = Math.max(end, Math.min(duration, Math.max(...words.map(w => w.endMs)) / 1000 + 0.08));
+  }
+  if (end - start < 0.3 || (start < 0.04 && duration - end < 0.04)) return {file, durationSeconds: duration, words};
+  const trimmed = file + ".trimmed.wav";
+  await exec("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-i", file, "-ss", String(start), "-t", String(end - start), "-c:a", "pcm_s16le", trimmed], {timeout: 60000});
+  const actual = await probe(trimmed);
+  const shift = Math.round(start * 1000);
+  const limit = Math.floor(actual * 1000);
+  const adjusted = words.map(w => ({...w, startMs: Math.max(0, Math.min(limit, w.startMs - shift)), endMs: Math.max(0, Math.min(limit, w.endMs - shift))}));
+  console.log("[render] Voice edge silence removed: " + (duration - actual).toFixed(2) + "s");
+  return {file: trimmed, durationSeconds: actual, words: adjusted};
+}
+
 export interface PrepareOptions {
+  prepareVoice?: typeof prepareVoice;
   /** Seconds of a local video file (the worker passes Remotion's getVideoMetadata). */
   measureVideo: (filePath: string) => Promise<number | null>;
   concurrency?: number;
@@ -77,18 +118,23 @@ export async function prepareRenderProps(job: RenderJob, publicDir: string, opti
   const scenes = await mapLimit(job.scenes, options.concurrency ?? 4, async (scene): Promise<VideoScene> => {
     const prefix = path.join(publicDir, `scene-${String(scene.sceneIndex).padStart(3, "0")}`);
     const audio = await downloadFile(scene.audioUrl, `${prefix}-voice`, options.downloadOptions);
+    let voice = {file: audio, durationSeconds: scene.durationSeconds, words: scene.words};
+    if (options.prepareVoice) {
+      try { voice = await options.prepareVoice(audio, scene.words); }
+      catch { console.warn("[render] Audio preparation failed; using original scene audio"); }
+    }
     const video = scene.videoClipUrl ? await downloadFile(scene.videoClipUrl, `${prefix}-clip`, options.downloadOptions) : null;
     // With a clip, the still is only a fallback; skip downloading it.
     const image = !video && scene.imageUrl ? await downloadFile(scene.imageUrl, `${prefix}-image`, options.downloadOptions) : null;
     if (!video && !image) throw new Error(`Scene ${scene.sceneIndex + 1} has no visual to render.`);
 
     return {
-      audioSrc: path.basename(audio),
+      audioSrc: path.basename(voice.file),
       imageSrc: image ? path.basename(image) : null,
       videoSrc: video ? path.basename(video) : null,
       videoDurationSeconds: video ? await options.measureVideo(video) : null,
-      durationSeconds: scene.durationSeconds,
-      words: scene.words,
+      durationSeconds: voice.durationSeconds,
+      words: voice.words,
     };
   });
 
