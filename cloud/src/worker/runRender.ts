@@ -5,7 +5,7 @@ import { ensureBrowser, getVideoMetadata, renderMedia, selectComposition } from 
 import { COMPOSITION_ID } from "../../remotion/timeline";
 import type { RenderJob } from "@/services/renderContract";
 import { AUDIT_FORM_URL, fetchVideoVisibility, isLockedPrivate, type ReportedVisibility } from "@/services/youtubeVisibility";
-import { prepareRenderProps } from "./assets";
+import { prepareRenderProps, prepareVoice } from "./assets";
 import { planEncoding } from "./encoding";
 import { RenderWebhookClient } from "./webhookClient";
 import { uploadVideoToYouTube } from "./youtubeUpload";
@@ -132,6 +132,7 @@ export async function runRender(config: WorkerConfig): Promise<RenderOutcome> {
     await rm(output, { force: true });
 
     const inputProps = await prepareRenderProps(job, publicDir, {
+      prepareVoice,
       measureVideo: async (file) => {
         try {
           return (await getVideoMetadata(file, { logLevel: "error" })).durationInSeconds ?? null;
