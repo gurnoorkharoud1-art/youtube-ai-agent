@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { toActionResult } from "@/lib/action";
+import { prisma } from "@/lib/prisma";
 import { requireOperator } from "@/lib/auth";
 import { ChannelInputSchema, createChannel, disconnectChannel, updateChannel } from "@/services/channels";
 
@@ -30,4 +31,22 @@ export async function disconnectChannelAction(channelId: string): Promise<void> 
   await disconnectChannel(channelId);
   revalidatePath(`/channels/${channelId}`);
   redirect(`/channels/${channelId}?youtube=disconnected`);
+}
+
+export async function deleteChannelAction(channelId: string, formData: FormData): Promise<void> {
+  await requireOperator();
+  const channel = await prisma.channel.findUnique({ where: { id: channelId } });
+  if (!channel) redirect("/channels");
+  if (channel.youtubeChannelId || channel.oauthAccessTokenEnc || channel.oauthRefreshTokenEnc || formData.get("confirmName") !== channel.name) {
+    redirect(`/channels/${channelId}?youtube=error&message=${encodeURIComponent("Only disconnected channels can be deleted. Type the exact channel name to confirm.")}`);
+  }
+  const deleted = await prisma.channel.deleteMany({ where: {
+    id: channelId, name: channel.name, youtubeChannelId: null,
+    oauthAccessTokenEnc: null, oauthRefreshTokenEnc: null,
+    projects: { none: { status: { in: ["QUEUED_FOR_RENDER", "RENDERING"] } } },
+    clipJobs: { none: { status: "RENDERING" } },
+  } });
+  if (!deleted.count) redirect(`/channels/${channelId}?youtube=error&message=${encodeURIComponent("Channel changed or a render is running. Try again after rendering finishes.")}`);
+  revalidatePath("/", "layout");
+  redirect("/channels");
 }
