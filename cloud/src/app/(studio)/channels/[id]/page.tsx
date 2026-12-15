@@ -19,7 +19,7 @@ import { flowWorkerStatus } from "@/services/flowWorker";
 import { openRequests } from "@/services/mastermind";
 import { hasAnalyticsScope, monetizationProgress } from "@/services/monetization";
 import { GOOGLE_PERMISSIONS_URL } from "@/lib/publicInfo";
-import { disconnectChannelAction } from "../actions";
+import { disconnectChannelAction, deleteChannelAction } from "../actions";
 import { ChannelForm } from "../channel-form";
 
 export const dynamic = "force-dynamic";
@@ -230,6 +230,26 @@ export default async function ChannelPage({
       </Card>
 
       <ChannelForm channelId={channel.id} initial={channel} youtubeConnected={Boolean(channel.youtubeChannelId)} />
+
+      {!channel.youtubeChannelId && !channel.oauthAccessTokenEnc && !channel.oauthRefreshTokenEnc ? (
+        <Card className="mt-6 border-red-500/40">
+          <CardHeader>
+            <CardTitle>Delete channel</CardTitle>
+            <CardDescription>
+              Permanently remove this Lumen channel, its schedule, projects, scenes and reports.
+              This does not delete your actual YouTube channel or published YouTube videos.
+              Download any videos you want to keep first. Stored media files are not automatically removed.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form action={deleteChannelAction.bind(null, channel.id)} className="grid gap-3">
+              <label htmlFor="confirmName" className="text-sm">Type {channel.name} to confirm deletion.</label>
+              <input id="confirmName" name="confirmName" required autoComplete="off" className="rounded-md border bg-transparent p-2 text-sm" />
+              <Button type="submit" variant="destructive">Delete channel permanently</Button>
+            </form>
+          </CardContent>
+        </Card>
+      ) : null}
     </div>
   );
 }
